@@ -158,6 +158,7 @@ pre{white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);borde
     <label class="ck"><input type="checkbox" id="cSQ"> Xáo thứ tự câu hỏi</label>
     <label class="ck"><input type="checkbox" id="cSO"> Xáo đáp án / các ý</label>
     <label class="ck"><input type="checkbox" id="sMusic"> Nhạc nền nhẹ nhàng</label>
+    <label id="sTrackWrap">Bài nhạc nền <select id="sTrack"></select></label>
     <label class="ck"><input type="checkbox" id="sSfx"> Âm thanh báo đúng / sai</label>
     <label>Âm lượng nhạc nền <input type="range" id="sMvol" min="0" max="100"></label>
     <label>Âm lượng hiệu ứng <input type="range" id="sSvol" min="0" max="100"></label>
@@ -812,8 +813,20 @@ const saveCfg = () => saveJSON('tn_cfg', cfg);
 /* =====================  Âm thanh: nhạc nền nhẹ + hiệu ứng đúng/sai  =====================
    Toàn bộ âm thanh được tạo trực tiếp bằng Web Audio API (không cần file mp3, không lo bản quyền,
    chạy được cả khi offline). Trình duyệt chỉ cho phát tiếng sau lần chạm/bấm đầu tiên của người dùng. */
+/* ====== DANH SÁCH NHẠC NỀN — muốn thêm / đổi nhạc chỉ cần sửa ở đây ======
+   1. Bỏ file .mp3 vào thư mục music/ trong repo GitHub (cùng cấp với index.html).
+   2. Thêm một dòng: { name: 'Tên hiển thị', src: 'music/ten-file.mp3' }
+   Dòng đầu (src rỗng) là nhạc tổng hợp có sẵn, không cần file. */
+const MUSIC_TRACKS = [
+  { name: 'Nhạc tổng hợp (mặc định)', src: '' },
+  { name: 'Nhạc con tôm', src: 'https://doanh1553.github.io/luyentap/music/nhac.mp3' },
+  // { name: 'Piano thư giãn', src: 'music/piano.mp3' },
+];
+
 const TNS = (() => {
-  const S = Object.assign({ music: false, sfx: true, mvol: 40, svol: 70 }, loadJSON('tn_snd2', {}));
+  const S = Object.assign({ music: false, sfx: true, mvol: 40, svol: 70, track: '' }, loadJSON('tn_snd2', {}));
+  let au = null;   // thẻ <audio> dùng cho nhạc từ file
+  const curSrc = () => { const t = MUSIC_TRACKS.find(t => t.src === S.track); return t ? t.src : ''; };
   const BPM = 86, STEP = 60 / BPM / 2;           // mỗi bước = nốt móc đơn
   let ctx = null, musicBus, sfxBus, delayIn, shaker, timer = null, stopTO = null, nextT = 0, stepN = 0, mi = 4;
   const save = () => saveJSON('tn_snd2', S);
@@ -903,15 +916,30 @@ const TNS = (() => {
     }
   }
   function pump() { if (!ctx) return; while (nextT < ctx.currentTime + 0.3) { playStep(stepN, nextT); nextT += STEP; stepN++; } }
+  function fileStart() {
+    if (!au) {
+      au = new Audio(); au.loop = true; au.preload = 'auto';
+      au.addEventListener('error', () => { if (au.getAttribute('src')) toast('Không tải được file nhạc (mã ' + (au.error ? au.error.code : '?') + '): ' + au.src); });
+    }
+    const src = curSrc();
+    if (au.getAttribute('src') !== src) au.src = src;
+    au.volume = Math.min(1, S.mvol / 100);
+    const p = au.play(); if (p && p.catch) p.catch(() => {});
+  }
+  function fileStop() { if (au) au.pause(); }
   function startMusic() {
-    if (!S.music || !init()) return;
+    if (!S.music) return;
+    if (curSrc()) { synthStop(); fileStart(); return; }
+    fileStop();
+    if (!init()) return;
     clearTimeout(stopTO); stopTO = null;
     if (ctx.state === 'suspended') ctx.resume();
     if (!timer) { nextT = ctx.currentTime + 0.15; stepN = 0; timer = setInterval(pump, 90); }
     musicBus.gain.cancelScheduledValues(ctx.currentTime);
     musicBus.gain.setTargetAtTime(mGain(), ctx.currentTime, 1.2);
   }
-  function stopMusic() {
+  function stopMusic() { fileStop(); synthStop(); }
+  function synthStop() {
     if (!ctx) return;
     musicBus.gain.cancelScheduledValues(ctx.currentTime);
     musicBus.gain.setTargetAtTime(0, ctx.currentTime, 0.3);
@@ -947,25 +975,31 @@ const TNS = (() => {
   const el = id => document.getElementById(id);
   function ui() {
     el('btnMusic').textContent = S.music ? '🎵 Nhạc: bật' : '🔇 Nhạc: tắt';
+    el('sTrack').value = curSrc();
     el('sMusic').checked = S.music; el('sSfx').checked = S.sfx; el('sMvol').value = S.mvol; el('sSvol').value = S.svol;
   }
   function setMusic(on) { S.music = on; save(); if (on) startMusic(); else stopMusic(); ui(); }
   function unlock() {
+    if (S.music && curSrc()) { if (!au || au.paused) startMusic(); return; }
     if (ctx && ctx.state === 'running' && (timer || !S.music)) return;
     if (!init()) return;
     if (ctx.state === 'suspended') ctx.resume();
     if (S.music) startMusic();
   }
   ['pointerdown', 'keydown', 'touchstart'].forEach(ev => document.addEventListener(ev, unlock, true));
+  MUSIC_TRACKS.forEach(t => { const o = document.createElement('option'); o.value = t.src; o.textContent = t.name; el('sTrack').appendChild(o); });
+  el('sTrackWrap').style.display = MUSIC_TRACKS.length > 1 ? '' : 'none';
+  el('sTrack').addEventListener('change', e => { S.track = e.target.value; save(); if (S.music) startMusic(); });
   el('btnMusic').addEventListener('click', () => setMusic(!S.music));
   el('sMusic').addEventListener('change', e => setMusic(e.target.checked));
   el('sSfx').addEventListener('change', e => { S.sfx = e.target.checked; save(); if (S.sfx) answer(true); });
-  el('sMvol').addEventListener('input', e => { S.mvol = +e.target.value; save(); if (ctx && timer) musicBus.gain.setTargetAtTime(mGain(), ctx.currentTime, 0.05); });
+  el('sMvol').addEventListener('input', e => { S.mvol = +e.target.value; save(); if (au) au.volume = Math.min(1, S.mvol / 100); if (ctx && timer) musicBus.gain.setTargetAtTime(mGain(), ctx.currentTime, 0.05); });
   el('sSvol').addEventListener('input', e => { S.svol = +e.target.value; save(); if (ctx) sfxBus.gain.setTargetAtTime(sGain(), ctx.currentTime, 0.05); });
   el('sSvol').addEventListener('change', () => answer(true));
   el('sTestOk').addEventListener('click', () => answer(true));
   el('sTestBad').addEventListener('click', () => answer(false));
   document.addEventListener('visibilitychange', () => {
+    if (au && curSrc()) { if (document.hidden) au.pause(); else if (S.music) startMusic(); }
     if (!ctx) return;
     if (document.hidden) ctx.suspend(); else if (S.music || S.sfx) ctx.resume();
   });
