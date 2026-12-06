@@ -58,6 +58,8 @@ button.sm{padding:4px 10px;font-size:14px}
 .sa input.ok{border-color:var(--ok);background:var(--okbg)}.sa input.bad{border-color:var(--bad);background:var(--badbg)}
 .exp{margin-top:10px;padding:10px 12px;border-left:3px solid var(--accent);background:var(--bg);border-radius:6px;font-size:15px}
 .exp p{margin:0 0 6px}
+.exp.itx{margin:0 0 8px;padding:8px 12px;font-size:14.5px}
+.ce2{margin-top:6px;font-size:14px}
 .result{border-color:var(--accent);border-width:2px}
 .result strong{font-size:26px}
 textarea{width:100%;min-height:120px;font:14px/1.5 ui-monospace,Menlo,Consolas,monospace;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:var(--r);padding:10px}
@@ -156,7 +158,6 @@ pre{white-space:pre-wrap;background:var(--bg);border:1px solid var(--line);borde
     <label class="ck"><input type="checkbox" id="cSQ"> Xáo thứ tự câu hỏi</label>
     <label class="ck"><input type="checkbox" id="cSO"> Xáo đáp án / các ý</label>
     <label class="ck"><input type="checkbox" id="sMusic"> Nhạc nền nhẹ nhàng</label>
-    <label id="sTrackWrap">Bài nhạc nền <select id="sTrack"></select></label>
     <label class="ck"><input type="checkbox" id="sSfx"> Âm thanh báo đúng / sai</label>
     <label>Âm lượng nhạc nền <input type="range" id="sMvol" min="0" max="100"></label>
     <label>Âm lượng hiệu ứng <input type="range" id="sSvol" min="0" max="100"></label>
@@ -467,6 +468,10 @@ const RE = {
   ans: /^\s*(?:Đáp án(?:\s+đúng)?|Dap an|ĐA|Answer|Key)\s*(?:[:：\-–]|là)\s*([\s\S]+)$/i,
   exp: /^\s*(?:Lời giải|Giải thích|Hướng dẫn giải|Giải)\s*(?:chi tiết)?\s*[:：]\s*([\s\S]*)$/i,
   mark: /\s*[\(\[]\s*(Đúng|Sai|Đ|S|đúng|sai)\s*[\)\]]\s*\.?\s*$/u,
+  expHead: /^\s*(?:(?:Bảng\s+)?đáp án\s*(?:và|,|&)\s*)?(?:Lời giải|Giải thích|Hướng dẫn giải)(?:\s+chi tiết)?\s*[:：]?\s*$/i,
+  expTF: /^\s*([a-fA-F])\s*[.):\-–]\s*(Đúng|Sai|Đ|S)(?![\p{L}])\s*[.:,;\-–]?\s*([\s\S]*)$/iu,
+  expOpt: /^\s*([A-Fa-f])\s*[.)]\s*(\S[\s\S]*)$/,
+  expKey: /^\s*(?:Chọn|Đáp án(?:\s+đúng)?(?:\s+là)?)\s*[:：]?\s*\(?([A-F])\)?(?![\p{L}\d])\s*[.):,;\-–]?\s*([\s\S]*)$/iu,
   keyLine: /^\s*Câu\s*(\d+)\s*[.:)\-–]?\s*([A-F])\s*\.?\s*$/i,
   keyLineTF: /^\s*Câu\s*(\d+)\s*[.:)\-–]?\s*(.+)$/i
 };
@@ -519,9 +524,17 @@ function addOpt(cur, h, star, fmt, lc) {
   if (m) { v = /^đ/i.test(m[1]); h = sub(h, 0, r.length - m[0].length); }
   cur.opts.push({ h: h.trim(), star, fmt, v, lc: !!lc });
 }
+/* Nhãn phần ("I", "II", "1"…) của dòng tiêu đề "Phần II. ..." */
+const partOf = s => { const m = s.match(/^\s*(?:PHẦN|Phần)\s+([IVX]+|\d+|[A-C])\b/) || s.match(/^\s*([IVX]{1,4})\s*[.)]\s/); return m ? m[1].toUpperCase() : ''; };
+/* Chuỗi chỉ gồm các ý đúng/sai (vd "a-Đ b-S", "Đ S Đ S") */
+const tfOnly = s => { const t = nfc(s).replace(/([a-fA-F]\s*[-–:=.)]?\s*)?(Đúng|Sai|Đ|S)(?![\p{L}])/giu, '').replace(/[\s,;.|\-–]/g, ''); return t === '' ? parseTF(s) : null; };
 function parseBlocks(blocks) {
   const drafts = [], keys = [], issues = [];
   let cur = null, last = null, sec = 0, secHint = null, lastNum = 0, inKey = false, usesCau = false;
+  /* Phần "Giải thích" gom ở cuối đề: lưu theo (phần, số câu) rồi gắn vào câu hỏi ở bước resolve */
+  let part = '', inExp = false, expPart = '', expSeq = 0, expLastNum = 0, expCur = null, expLast = null;
+  const exps = [];
+  const getExp = num => { let e = exps.find(x => x.seq === expSeq && x.num === num); if (!e) { e = { seq: expSeq, part: expPart, num, html: [], items: [], used: false }; exps.push(e); } return e; };
   const fin = () => {
     if (!cur) return;
     if (!cur.opts.length) {
@@ -538,22 +551,61 @@ function parseBlocks(blocks) {
   };
   for (let bi = 0; bi < blocks.length; bi++) {
     const b = blocks[bi];
-    if (b.k === 'key') { fin(); b.keys.forEach(k => keys.push({ ...k, pos: bi })); inKey = true; continue; }
+    if (b.k === 'key') { fin(); b.keys.forEach(k => keys.push({ ...k, pos: bi })); inKey = true; inExp = false; continue; }
     if (b.k === 't') { if (cur && !cur.opts.length) cur.stem.push({ h: b.html, table: true }); continue; }
     const raw = b.raw, tx = raw.trim();
     if (!tx && !/<img/.test(b.html)) continue;
+    if (RE.expHead.test(raw)) { fin(); inExp = true; inKey = false; expPart = ''; expSeq++; expLastNum = 0; expCur = null; expLast = null; continue; }
+    if (inExp && RE.dethead.test(raw)) inExp = false;
+    else if (inExp && RE.keyHead.test(raw)) { inExp = false; inKey = true; continue; }
+    if (inExp) {
+      let m, k;
+      if (tx.length < 80 && (RE.head.test(raw) || RE.head2.test(raw))) { expPart = partOf(raw); expSeq++; expLastNum = 0; expCur = null; expLast = null; continue; }
+      if ((m = raw.match(RE.q))) {
+        const num = +m[1], rest = m[2];
+        if (num <= expLastNum) expSeq++;
+        expLastNum = num; expLast = null;
+        if ((k = rest.match(RE.expTF))) {
+          expCur = getExp(num);
+          const it = { i: 'abcdef'.indexOf(k[1].toLowerCase()), v: /^đ/i.test(k[2]), html: sub(b.html, raw.length - k[3].length) };
+          expCur.items.push(it); expLast = it; continue;
+        }
+        if ((k = rest.match(RE.expKey))) {
+          keys.push({ type: 'mc', num, v: k[1].toUpperCase(), pos: bi });
+          expCur = getExp(num); const t = sub(b.html, raw.length - k[2].length); if (t) expCur.html.push(t); continue;
+        }
+        if (/^\s*[A-F]\s*\.?\s*$/.test(rest)) { keys.push({ type: 'mc', num, v: rest.replace(/[^A-F]/g, ''), pos: bi }); expCur = null; continue; }
+        const tf = rest.length < 40 ? tfOnly(rest) : null;
+        if (tf) { keys.push({ type: 'tf', num, v: tf, pos: bi }); expCur = null; continue; }
+        expCur = getExp(num);
+        const t = sub(b.html, raw.length - rest.length); if (t) expCur.html.push(t);
+        continue;
+      }
+      if (expCur) {
+        if ((k = raw.match(RE.expTF))) {
+          const it = { i: 'abcdef'.indexOf(k[1].toLowerCase()), v: /^đ/i.test(k[2]), html: sub(b.html, raw.length - k[3].length) };
+          expCur.items.push(it); expLast = it; continue;
+        }
+        if ((!expCur.html.length || expCur.items.length) && (k = raw.match(RE.expOpt)) && LET.indexOf(k[1].toUpperCase()) === expCur.items.length) {
+          const it = { i: expCur.items.length, v: null, html: sub(b.html, raw.length - k[2].length) };
+          expCur.items.push(it); expLast = it; continue;
+        }
+        if (expLast) expLast.html += ' ' + b.html; else expCur.html.push(b.html);
+      }
+      continue;
+    }
     const kt = textKeys(blocks, bi);
     if (kt) { fin(); kt.keys.forEach(k => keys.push({ ...k, pos: bi })); bi += kt.skip; inKey = true; continue; }
     let m;
     if (inKey && (m = raw.match(RE.keyLine))) { keys.push({ type: 'mc', num: +m[1], v: m[2].toUpperCase(), pos: bi }); continue; }
     if (inKey && (m = raw.match(RE.keyLineTF))) { const tf = parseTF(m[2]); if (tf) { keys.push({ type: 'tf', num: +m[1], v: tf, pos: bi }); continue; } }
-    if (RE.dethead.test(raw)) { fin(); sec++; secHint = null; inKey = false; lastNum = 0; continue; }
-    if (RE.head.test(raw) || RE.head2.test(raw)) { fin(); sec++; secHint = hintOf(tx); lastNum = 0; continue; }
+    if (RE.dethead.test(raw)) { fin(); sec++; secHint = null; inKey = false; lastNum = 0; part = ''; continue; }
+    if (RE.head.test(raw) || RE.head2.test(raw)) { fin(); sec++; secHint = hintOf(tx); lastNum = 0; part = partOf(raw); continue; }
     if (RE.keyHead.test(raw)) { fin(); inKey = true; continue; }
     if (!cur) { const h = hintOf(tx); if (h && tx.length < 300) secHint = h; }
     if (cur && (m = raw.match(RE.ans))) { applyAns(cur, m[1].trim()); last = null; continue; }
     if (cur && (m = raw.match(RE.exp))) {
-      cur.exp = []; const p = sub(b.html, raw.length - m[1].length); if (p) cur.exp.push(p);
+      cur.exp = []; cur.expAt = cur.opts.length; const p = sub(b.html, raw.length - m[1].length); if (p) cur.exp.push(p);
       last = { k: 'exp' }; continue;
     }
     let num = null, rest = null;
@@ -561,7 +613,7 @@ function parseBlocks(blocks) {
     else if (!usesCau && (m = raw.match(RE.qn)) && (+m[1] === 1 || +m[1] === lastNum + 1) && !(cur && cur.opts.length === 0 && cur.stem.length === 0 && false)) { num = +m[1]; rest = m[2]; }
     if (num !== null) {
       fin();
-      cur = { num, sec, hint: secHint, pos: bi, stem: [], opts: [], ansMC: -1, ansTF: null, saAns: null, exp: [], warns: [] };
+      cur = { num, sec, part, hint: secHint, pos: bi, stem: [], opts: [], ansMC: -1, ansTF: null, saAns: null, exp: [], warns: [] };
       lastNum = num;
       if (rest.trim() || /<img/.test(b.html)) cur.stem.push({ h: sub(b.html, raw.length - rest.length) });
       last = { k: 'stem' }; continue;
@@ -569,6 +621,8 @@ function parseBlocks(blocks) {
     if (cur && (m = raw.match(RE.opt))) {
       const idx = LET.indexOf(m[2].toUpperCase());
       if (idx === cur.opts.length) {
+        /* Nếu vừa có dòng "Giải thích:" ngay sau ý trước đó mà lại còn ý tiếp theo -> lời giải thuộc về ý đó */
+        if (cur.opts.length && cur.expAt === cur.opts.length && cur.exp.length) { cur.opts[cur.opts.length - 1].e = cur.exp.join(' '); cur.exp = []; cur.expAt = -1; }
         if (idx === 0 && m[2] === 'A') {
           const offs = splitInline(raw);
           if (offs.length >= 2) {
@@ -594,12 +648,19 @@ function parseBlocks(blocks) {
     } else if (!inKey && (RE.opt.test(raw) || RE.ans.test(raw))) issues.push({ lvl: 'warn', msg: `Dòng “${shorten(tx)}” nằm ngoài mọi câu hỏi nên bị bỏ qua` });
   }
   fin();
-  return resolve(drafts, keys, issues);
+  return resolve(drafts, keys, issues, exps);
 }
 const stemHtml = st => st.map(x => x.table ? x.h : x.li ? '<p>• ' + x.h + '</p>' : '<p>' + x.h + '</p>').join('');
 const TFRE = /đúng\s*[\/\-]?\s*(hoặc\s*)?sai/i;
-function resolve(drafts, keys, issues) {
-  issues = issues || [];
+const expHtml = e => e.html.map(x => '<p>' + x + '</p>').concat(e.items.slice().sort((a, b) => a.i - b.i).map(it => '<p><b>' + LET[it.i] + (it.v === true ? '. Đúng.' : it.v === false ? '. Sai.' : '.') + '</b> ' + it.html + '</p>')).join('');
+function resolve(drafts, keys, issues, exps) {
+  issues = issues || []; exps = exps || [];
+  /* Tìm lời giải gom ở cuối đề cho câu d: ưu tiên cùng phần + đúng dạng (ý a–d cho Đúng/Sai), rồi đến đúng dạng */
+  const takeExp = (d, type) => {
+    const c = exps.filter(e => e.num === d.num && !e.used), ok = e => type === 'tf' ? e.items.length > 0 : e.items.length === 0;
+    const e = (d.part && c.find(x => x.part === d.part && ok(x))) || c.find(ok) || (d.part && c.find(x => x.part === d.part)) || null;
+    if (e) e.used = true; return e;
+  };
   const qs = [];
   const keyOf = (type, num, pos) => { const c = keys.filter(k => k.type === type && k.num === num); return c.find(k => k.pos > pos) || c[c.length - 1]; };
   const have = { mc: new Set(), tf: new Set(), sa: new Set() };
@@ -618,7 +679,10 @@ function resolve(drafts, keys, issues) {
     (d.warns || []).forEach(w => issues.push({ lvl: 'warn', qi, msg: w }));
     if (guess) issues.push({ lvl: 'warn', qi, msg: 'Không thấy phương án A–D, ý a–d hay đáp án: tạm xếp là Trả lời ngắn. Nếu đây không phải câu hỏi (ví dụ tiêu đề) hãy xóa, nếu đúng là câu hỏi hãy đổi loại hoặc thêm phương án' });
     have[type].add(d.num);
-    const base = { num: d.num, q, exp: d.exp.length ? d.exp.map(x => '<p>' + x + '</p>').join('') : '' };
+    const ex = d.exp.length ? null : takeExp(d, type);
+    const base = { num: d.num, q, exp: d.exp.length ? d.exp.map(x => '<p>' + x + '</p>').join('') : (ex ? (type === 'tf' ? ex.html.map(x => '<p>' + x + '</p>').join('') : expHtml(ex)) : '') };
+    if (type !== 'tf' && d.opts.some(o => o.e)) base.exp += d.opts.map((o, i) => o.e ? '<p><b>' + LET[i] + '.</b> ' + o.e + '</p>' : '').join('');
+    if (type === 'tf' && ex) { const left = ex.items.filter(x => !(x.i >= 0 && x.i < n)); if (left.length) base.exp += expHtml({ html: [], items: left }); }
     if (type === 'mc') {
       let ans = d.opts.findIndex(o => o.star);
       if (ans < 0 && d.ansMC >= 0 && d.ansMC < n) ans = d.ansMC;
@@ -632,7 +696,10 @@ function resolve(drafts, keys, issues) {
         if (v === null && o.star) v = true;
         if (v === null && d.ansTF && d.ansTF[i] !== undefined) v = d.ansTF[i];
         if (v === null && k && k.v[i] !== undefined) v = k.v[i];
-        return { t: o.h, v };
+        if (v === null && ex) { const it = ex.items.find(x => x.i === i); if (it && it.v !== null) v = it.v; }
+        let e = o.e || '';
+        if (!e && ex) { const it = ex.items.find(x => x.i === i); if (it && it.html) e = it.html; }
+        return e ? { t: o.h, v, e } : { t: o.h, v };
       });
       if (d.opts.some(o => o.star)) items.forEach(i => { if (i.v === null) i.v = false; });
       qs.push({ ...base, type: 'tf', items });
@@ -652,6 +719,8 @@ function resolve(drafts, keys, issues) {
     if (miss.length) issues.push({ lvl: 'warn', msg: `Số thứ tự câu bị nhảy${tag}: không thấy câu ${miss.join(', ')}. Có thể máy bỏ sót câu đó, hoặc đề đánh số thiếu` });
     if (dup.length) issues.push({ lvl: 'warn', msg: `Số câu xuất hiện nhiều lần${tag}: ${[...new Set(dup)].join(', ')}` });
   });
+  const lost = exps.filter(e => !e.used && (e.html.length || e.items.length));
+  if (lost.length) issues.push({ lvl: 'warn', msg: `Phần giải thích có câu ${lost.slice(0, 20).map(e => e.num + (e.part ? ' (phần ' + e.part + ')' : '')).join(', ')}${lost.length > 20 ? '…' : ''} nhưng không thấy câu hỏi tương ứng nên không gắn được lời giải` });
   ['mc', 'tf', 'sa'].forEach(t => {
     const bad = [...new Set(keys.filter(k => k.type === t && !have[t].has(k.num)).map(k => k.num))];
     if (bad.length) issues.push({ lvl: 'warn', msg: `Bảng đáp án có câu ${bad.slice(0, 20).join(', ')}${bad.length > 20 ? '…' : ''} (${TYPE_NAME[t]}) nhưng không thấy câu hỏi tương ứng (hoặc câu đó được nhận là loại khác)` });
@@ -669,10 +738,19 @@ function cleanQ(q) {
   if (!q || typeof q !== 'object') return null;
   const o = { type: q.type, num: q.num, q: cl(q.q), exp: cl(q.exp) };
   if (q.type === 'mc' && Array.isArray(q.opts) && q.opts.length >= 2) { o.opts = q.opts.map(cl); o.ans = Number.isInteger(q.ans) ? q.ans : -1; }
-  else if (q.type === 'tf' && Array.isArray(q.items) && q.items.length >= 2) o.items = q.items.map(i => ({ t: cl(i.t), v: typeof i.v === 'boolean' ? i.v : null }));
+  else if (q.type === 'tf' && Array.isArray(q.items) && q.items.length >= 2) o.items = q.items.map(i => { const r = { t: cl(i.t), v: typeof i.v === 'boolean' ? i.v : null }; if (i.e) r.e = cl(i.e); return r; });
   else if (q.type === 'sa') o.ans = q.ans == null ? null : String(q.ans);
   else return null;
+  splitTfExp(o);
   o.id = qid(o); return o;
+}
+/* Bộ đề cũ: lời giải của 4 ý đã bị gộp thành một khối "A. Đúng. … B. Sai. …" -> tách lại theo từng ý */
+function splitTfExp(q) {
+  if (!q || q.type !== 'tf' || !Array.isArray(q.items) || !q.exp || q.items.some(i => i.e)) return q;
+  let got = 0;
+  const rest = q.exp.replace(/<p><b>([A-F])\.(?: (?:Đúng|Sai)\.)?<\/b> ([\s\S]*?)<\/p>/g, (m, L, h) => { const it = q.items['ABCDEF'.indexOf(L)]; if (!it || !h.trim()) return m; it.e = h; got++; return ''; });
+  if (got) q.exp = rest.trim();
+  return q;
 }
 
 /* =====================  Đọc file  ===================== */
@@ -720,9 +798,10 @@ const idb = {
   async set(k, v) { const db = await this.open(); return new Promise((res, rej) => { const t = db.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = () => res(); t.onerror = () => rej(t.error); }); }
 };
 async function loadSets() {
-  try { const x = await idb.get('sets'); if (Array.isArray(x)) return x; } catch (e) {}
+  const fixSets = a => { a.forEach(st => (st.qs || []).forEach(splitTfExp)); return a; };
+  try { const x = await idb.get('sets'); if (Array.isArray(x)) return fixSets(x); } catch (e) {}
   const d = loadJSON('tn_v2', null);
-  if (d && Array.isArray(d.sets)) return d.sets;
+  if (d && Array.isArray(d.sets)) return fixSets(d.sets);
   const old = loadJSON('tn_bank', null);
   if (Array.isArray(old) && old.length) return [mkSet('Bộ đề cũ', old.map(migrate))];
   return document.getElementById('tn-embed') ? [] : [mkSet('Câu hỏi mẫu', parseText(SAMPLE).qs)];
@@ -733,20 +812,8 @@ const saveCfg = () => saveJSON('tn_cfg', cfg);
 /* =====================  Âm thanh: nhạc nền nhẹ + hiệu ứng đúng/sai  =====================
    Toàn bộ âm thanh được tạo trực tiếp bằng Web Audio API (không cần file mp3, không lo bản quyền,
    chạy được cả khi offline). Trình duyệt chỉ cho phát tiếng sau lần chạm/bấm đầu tiên của người dùng. */
-/* ====== DANH SÁCH NHẠC NỀN — muốn thêm / đổi nhạc chỉ cần sửa ở đây ======
-   1. Bỏ file .mp3 vào thư mục music/ trong repo GitHub (cùng cấp với index.html).
-   2. Thêm một dòng: { name: 'Tên hiển thị', src: 'music/ten-file.mp3' }
-   Dòng đầu (src rỗng) là nhạc tổng hợp có sẵn, không cần file. */
-const MUSIC_TRACKS = [
-  { name: 'Nhạc tổng hợp (mặc định)', src: '' },
-  { name: 'Nhạc con tôm', src: 'https://doanh1553.github.io/luyentap/music/nhac.mp3' },
-  // { name: 'Piano thư giãn', src: 'music/piano.mp3' }, 
-];
-
 const TNS = (() => {
-  const S = Object.assign({ music: false, sfx: true, mvol: 40, svol: 70, track: '' }, loadJSON('tn_snd2', {}));
-  let au = null;   // thẻ <audio> dùng cho nhạc từ file
-  const curSrc = () => { const t = MUSIC_TRACKS.find(t => t.src === S.track); return t ? t.src : ''; };
+  const S = Object.assign({ music: false, sfx: true, mvol: 40, svol: 70 }, loadJSON('tn_snd2', {}));
   const BPM = 86, STEP = 60 / BPM / 2;           // mỗi bước = nốt móc đơn
   let ctx = null, musicBus, sfxBus, delayIn, shaker, timer = null, stopTO = null, nextT = 0, stepN = 0, mi = 4;
   const save = () => saveJSON('tn_snd2', S);
@@ -836,30 +903,15 @@ const TNS = (() => {
     }
   }
   function pump() { if (!ctx) return; while (nextT < ctx.currentTime + 0.3) { playStep(stepN, nextT); nextT += STEP; stepN++; } }
-  function fileStart() {
-    if (!au) {
-      au = new Audio(); au.loop = true; au.preload = 'auto';
-      au.addEventListener('error', () => { if (au.getAttribute('src')) toast('Lỗi nhạc (mã ' + (au.error ? au.error.code : '?') + '): ' + au.src); });
-    }
-    const src = curSrc();
-    if (au.getAttribute('src') !== src) au.src = src;
-    au.volume = Math.min(1, S.mvol / 100);
-    const p = au.play(); if (p && p.catch) p.catch(() => {});
-  }
-  function fileStop() { if (au) au.pause(); }
   function startMusic() {
-    if (!S.music) return;
-    if (curSrc()) { synthStop(); fileStart(); return; }
-    fileStop();
-    if (!init()) return;
+    if (!S.music || !init()) return;
     clearTimeout(stopTO); stopTO = null;
     if (ctx.state === 'suspended') ctx.resume();
     if (!timer) { nextT = ctx.currentTime + 0.15; stepN = 0; timer = setInterval(pump, 90); }
     musicBus.gain.cancelScheduledValues(ctx.currentTime);
     musicBus.gain.setTargetAtTime(mGain(), ctx.currentTime, 1.2);
   }
-  function stopMusic() { fileStop(); synthStop(); }
-  function synthStop() {
+  function stopMusic() {
     if (!ctx) return;
     musicBus.gain.cancelScheduledValues(ctx.currentTime);
     musicBus.gain.setTargetAtTime(0, ctx.currentTime, 0.3);
@@ -895,31 +947,25 @@ const TNS = (() => {
   const el = id => document.getElementById(id);
   function ui() {
     el('btnMusic').textContent = S.music ? '🎵 Nhạc: bật' : '🔇 Nhạc: tắt';
-    el('sTrack').value = curSrc();
     el('sMusic').checked = S.music; el('sSfx').checked = S.sfx; el('sMvol').value = S.mvol; el('sSvol').value = S.svol;
   }
   function setMusic(on) { S.music = on; save(); if (on) startMusic(); else stopMusic(); ui(); }
   function unlock() {
-    if (S.music && curSrc()) { if (!au || au.paused) startMusic(); return; }
     if (ctx && ctx.state === 'running' && (timer || !S.music)) return;
     if (!init()) return;
     if (ctx.state === 'suspended') ctx.resume();
     if (S.music) startMusic();
   }
   ['pointerdown', 'keydown', 'touchstart'].forEach(ev => document.addEventListener(ev, unlock, true));
-  MUSIC_TRACKS.forEach(t => { const o = document.createElement('option'); o.value = t.src; o.textContent = t.name; el('sTrack').appendChild(o); });
-  el('sTrackWrap').style.display = MUSIC_TRACKS.length > 1 ? '' : 'none';
-  el('sTrack').addEventListener('change', e => { S.track = e.target.value; save(); if (S.music) startMusic(); });
   el('btnMusic').addEventListener('click', () => setMusic(!S.music));
   el('sMusic').addEventListener('change', e => setMusic(e.target.checked));
   el('sSfx').addEventListener('change', e => { S.sfx = e.target.checked; save(); if (S.sfx) answer(true); });
-  el('sMvol').addEventListener('input', e => { S.mvol = +e.target.value; save(); if (au) au.volume = Math.min(1, S.mvol / 100); if (ctx && timer) musicBus.gain.setTargetAtTime(mGain(), ctx.currentTime, 0.05); });
+  el('sMvol').addEventListener('input', e => { S.mvol = +e.target.value; save(); if (ctx && timer) musicBus.gain.setTargetAtTime(mGain(), ctx.currentTime, 0.05); });
   el('sSvol').addEventListener('input', e => { S.svol = +e.target.value; save(); if (ctx) sfxBus.gain.setTargetAtTime(sGain(), ctx.currentTime, 0.05); });
   el('sSvol').addEventListener('change', () => answer(true));
   el('sTestOk').addEventListener('click', () => answer(true));
   el('sTestBad').addEventListener('click', () => answer(false));
   document.addEventListener('visibilitychange', () => {
-    if (au && curSrc()) { if (document.hidden) au.pause(); else if (S.music) startMusic(); }
     if (!ctx) return;
     if (document.hidden) ctx.suspend(); else if (S.music || S.sfx) ctx.resume();
   });
@@ -963,7 +1009,7 @@ function mkItem(q, st) {
     return { type: 'mc', src: q, id: q.id, q: q.q, exp: q.exp, sel: st && st.sel >= 0 ? st.sel : -1, flag: fl, opts: arr };
   }
   if (q.type === 'tf') {
-    let arr = q.items.map((i, k) => ({ t: i.t, v: i.v, pick: null, o: k }));
+    let arr = q.items.map((i, k) => ({ t: i.t, v: i.v, e: i.e || '', pick: null, o: k }));
     if (st && st.ord) { arr = st.ord.map(i => arr[i]).filter(Boolean); if (st.p) arr.forEach((it, k) => { if (st.p[k] === true || st.p[k] === false) it.pick = st.p[k]; }); }
     else if (so) arr = shuffle(arr);
     return { type: 'tf', src: q, id: q.id, q: q.q, exp: q.exp, flag: fl, items: arr };
@@ -1027,6 +1073,7 @@ function qHtml(i) {
         return `<button class="${c}" data-q="${i}" data-s="${k}" data-v="${b ? 1 : 0}" ${s ? 'disabled' : ''}>${label}</button>`;
       };
       h += `<div class="st"><p>${'abcdef'[k]}) ${it.t}</p><div class="tf">${btn(true, 'Đúng')}${btn(false, 'Sai')}</div></div>`;
+      if (s && it.e) h += `<div class="exp itx"><b>Giải thích:</b> ${it.e}</div>`;
     });
   } else {
     const s = revealQ(q); allShown = s; const ok = s && saOk(q);
@@ -1202,7 +1249,7 @@ const lbl = (q, i) => `Câu ${q.num || i + 1} (${TYPE_NAME[q.type]})`;
 const issOf = q => qIssues(q).concat((q._notes || []).map(m => ({ lvl: 'warn', msg: m })));
 function pvBody(q, g, i) {
   if (q.type === 'mc') return q.opts.map((o, j) => `<button class="opt ${q.ans === j ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-po="${j}"><b>${LET[j]}</b><span>${o}</span></button>`).join('') + '<p class="msg">Bấm vào phương án để chọn đáp án đúng.</p>';
-  if (q.type === 'tf') return q.items.map((it, k) => `<div class="st"><p>${'abcdef'[k]}) ${it.t}</p><div class="tf"><button class="${it.v === true ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-ps="${k}" data-pv="1">Đúng</button><button class="${it.v === false ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-ps="${k}" data-pv="0">Sai</button></div></div>`).join('');
+  if (q.type === 'tf') return q.items.map((it, k) => `<div class="st"><p>${'abcdef'[k]}) ${it.t}</p><div class="tf"><button class="${it.v === true ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-ps="${k}" data-pv="1">Đúng</button><button class="${it.v === false ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-ps="${k}" data-pv="0">Sai</button></div></div>${it.e ? `<div class="exp itx"><b>Giải thích:</b> ${it.e}</div>` : ''}`).join('');
   return `<input type="text" data-pa="${g}:${i}" value="${esc(q.ans || '')}" placeholder="Nhập đáp án đúng">`;
 }
 function pvRow(g, i, open) {
@@ -1210,7 +1257,7 @@ function pvRow(g, i, open) {
   const tools = `<div class="row" style="margin:0 0 8px"><select data-ptype="${g}:${i}" aria-label="Loại câu">${['mc', 'tf', 'sa'].map(t => `<option value="${t}" ${q.type === t ? 'selected' : ''}>${TYPE_NAME[t]}</option>`).join('')}</select>${q._base !== undefined ? `<label class="ck"><input type="checkbox" data-pkeep="${g}:${i}" ${q._keep ? 'checked' : ''}> Kèm ảnh gốc</label>` : ''}<button class="sm" data-pedit="${g}:${i}">Sửa đầy đủ</button><button class="sm" data-pdel="${g}:${i}">Xóa câu này</button></div>`;
   const msgs = is.length ? `<div class="msg" style="margin:0 0 8px;color:${err ? 'var(--bad)' : 'var(--warn)'}">${is.map(x => esc(x.msg)).join('<br>')}</div>` : '';
   const raw = q._raw ? `<details><summary>Chữ máy đọc được từ ảnh${q._src ? ' (' + esc(q._src) + ')' : ''}</summary><pre>${esc(q._raw)}</pre></details>` : '';
-  return `<details class="pv ${err ? 'bad' : is.length ? 'warnr' : ''}" id="pv${g}_${i}" ${open ? 'open' : ''}><summary>${lbl(q, i)} · ${ansText(q)}${is.length ? ` · ${is.length} vấn đề` : ''}</summary><div class="pvb">${tools}${msgs}<div class="q">${q.q}</div>${pvBody(q, g, i)}${raw}</div></details>`;
+  return `<details class="pv ${err ? 'bad' : is.length ? 'warnr' : ''}" id="pv${g}_${i}" ${open ? 'open' : ''}><summary>${lbl(q, i)} · ${ansText(q)}${is.length ? ` · ${is.length} vấn đề` : ''}</summary><div class="pvb">${tools}${msgs}<div class="q">${q.q}</div>${pvBody(q, g, i)}${q.exp ? `<div class="exp"><b>Giải thích chung:</b>${q.exp}</div>` : ''}${raw}</div></details>`;
 }
 function gIssues(g) {
   const all = (g.issues || []).slice(), ex = new Map();
@@ -1412,7 +1459,7 @@ function edOpen(q, from, qi, setId) {
   ed = {
     q, from: from || 'manage', qi, type: q ? q.type : 'mc',
     setId: s ? s.id : (setId && sets.some(x => x.id === setId) ? setId : (cfg.set !== 'all' && sets.some(x => x.id === cfg.set) ? cfg.set : (sets[0] ? sets[0].id : '__new'))),
-    rows: q ? (q.type === 'mc' ? q.opts.map((h, i) => ({ h, ok: i === q.ans, v: null })) : q.type === 'tf' ? q.items.map(i => ({ h: i.t, ok: false, v: i.v })) : []) : [0, 1, 2, 3].map(() => ({ h: '', ok: false, v: null })),
+    rows: q ? (q.type === 'mc' ? q.opts.map((h, i) => ({ h, ok: i === q.ans, v: null })) : q.type === 'tf' ? q.items.map(i => ({ h: i.t, ok: false, v: i.v, e: i.e || '' })) : []) : [0, 1, 2, 3].map(() => ({ h: '', ok: false, v: null })),
     ans: q && q.type === 'sa' ? (q.ans || '') : ''
   };
   showPanel('edit');
@@ -1429,7 +1476,7 @@ function edRender() {
   const mc = t === 'mc';
   while (ed.rows.length < 4) ed.rows.push({ h: '', ok: false, v: null });
   B.innerHTML = `<p class="msg">${mc ? 'Các phương án: bấm nút tròn ở phương án đúng.' : 'Các ý: chọn Đúng hoặc Sai cho từng ý.'}</p>` +
-    ed.rows.map((r, i) => `<div class="erow"><b class="el">${(mc ? LET : 'abcdef')[i]}</b>${mc ? `<input type="radio" name="ecor" ${r.ok ? 'checked' : ''} aria-label="Đáp án đúng">` : `<select aria-label="Đúng hay sai"><option value="">?</option><option value="1" ${r.v === true ? 'selected' : ''}>Đúng</option><option value="0" ${r.v === false ? 'selected' : ''}>Sai</option></select>`}<div class="ce" contenteditable="true" data-ph="${mc ? 'Nội dung phương án' : 'Nội dung ý'}">${r.h}</div><button class="sm" data-rdel="${i}" aria-label="Xóa dòng">✕</button></div>`).join('') +
+    ed.rows.map((r, i) => `<div class="erow"><b class="el">${(mc ? LET : 'abcdef')[i]}</b>${mc ? `<input type="radio" name="ecor" ${r.ok ? 'checked' : ''} aria-label="Đáp án đúng">` : `<select aria-label="Đúng hay sai"><option value="">?</option><option value="1" ${r.v === true ? 'selected' : ''}>Đúng</option><option value="0" ${r.v === false ? 'selected' : ''}>Sai</option></select>`}${mc ? `<div class="ce" contenteditable="true" data-ph="Nội dung phương án">${r.h}</div>` : `<div style="flex:1;min-width:0"><div class="ce" contenteditable="true" data-ph="Nội dung ý">${r.h}</div><div class="ce ce2" contenteditable="true" data-ph="Giải thích riêng cho ý này (không bắt buộc)">${r.e || ''}</div></div>`}<button class="sm" data-rdel="${i}" aria-label="Xóa dòng">✕</button></div>`).join('') +
     `<div class="row"><button class="sm" id="eAdd" ${ed.rows.length >= 6 ? 'disabled' : ''}>+ Thêm ${mc ? 'phương án' : 'ý'}</button></div>` +
     (mc ? '<p class="msg">Nếu các phương án đã nằm sẵn trong ảnh của câu hỏi, để trống nội dung phương án (chỉ giữ A, B, C, D) và chọn đáp án đúng.</p>' : '');
 }
@@ -1437,7 +1484,8 @@ function edCapture() {
   if (ed.type === 'sa') { const a = $('#eAns'); if (a) ed.ans = a.value; return; }
   ed.rows = [...document.querySelectorAll('#eBody .erow')].map(r => {
     const rd = r.querySelector('input[type=radio]'), se = r.querySelector('select');
-    return { h: cl(r.querySelector('.ce').innerHTML).trim(), ok: !!(rd && rd.checked), v: se ? (se.value === '' ? null : se.value === '1') : null };
+    const c2 = r.querySelector('.ce2');
+    return { h: cl(r.querySelector('.ce').innerHTML).trim(), ok: !!(rd && rd.checked), v: se ? (se.value === '' ? null : se.value === '1') : null, e: c2 ? cl(c2.innerHTML).trim() : '' };
   });
 }
 async function insertImgs(ce, files) {
@@ -1462,7 +1510,7 @@ function edSave(next) {
       o.opts = rows.map(r => r.h); o.ans = a;
     } else {
       if (rows.some(r => r.v === null)) { toast('Hãy chọn Đúng hoặc Sai cho tất cả các ý.'); return; }
-      o.items = rows.map(r => ({ t: r.h, v: r.v }));
+      o.items = rows.map(r => hasC(r.e) ? { t: r.h, v: r.v, e: r.e } : { t: r.h, v: r.v });
     }
   }
   o.id = qid(o);
