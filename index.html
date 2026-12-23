@@ -283,6 +283,7 @@ Câu 3. Kết quả của 12 : 4 + 2 là?
 <div id="toast" role="status"></div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <script>
 const PRISTINE = '<!DOCTYPE html>\n' + document.documentElement.outerHTML;
@@ -339,12 +340,20 @@ let tT;
 function toast(m) { const t = $('#toast'); t.textContent = m; t.classList.add('show'); clearTimeout(tT); tT = setTimeout(() => t.classList.remove('show'), 4200); }
 
 /* Chỉ giữ lại các thẻ an toàn khi hiển thị nội dung câu hỏi (kể cả bảng và ảnh) */
+const MNS = 'http://www.w3.org/1998/Math/MathML';
 const OKTAG = new Set(['B','STRONG','I','EM','U','SUP','SUB','TABLE','THEAD','TBODY','TR','TD','TH','P','DIV','IMG','BR','S']);
 function san(node) {
   let o = '';
   for (const n of node.childNodes) {
     if (n.nodeType === 3) o += esc(nfc(n.nodeValue));
     else if (n.nodeType === 1) {
+      if (n.namespaceURI === MNS) {
+        const m = n.localName;
+        if (/^(math|mrow|mi|mn|mo|mtext|mfrac|msup|msub|msubsup|msqrt|mroot|mover|munder|munderover|mtable|mtr|mtd)$/.test(m))
+          o += '<' + m + (m === 'mi' && n.getAttribute('mathvariant') === 'normal' ? ' mathvariant="normal"' : '') + '>' + san(n) + '</' + m + '>';
+        else o += san(n);
+        continue;
+      }
       const t = n.tagName;
       if (t === 'SCRIPT' || t === 'STYLE') continue;
       if (t === 'IMG') { const s = n.getAttribute('src') || ''; if (/^(data:image\/|https?:)/i.test(s)) o += '<img src="' + esc(s) + '" alt="">'; continue; }
@@ -467,7 +476,7 @@ const RE = {
   qn: /^\s*(\d+)\s*[.)]\s+(\S[\s\S]*)$/,
   opt: /^\s*(\*)?\s*([A-Fa-f])\s*[.)]\s*([\s\S]*)$/,
   ans: /^\s*(?:Đáp án(?:\s+đúng)?|Dap an|ĐA|Answer|Key)\s*(?:[:：\-–]|là)\s*([\s\S]+)$/i,
-  exp: /^\s*(?:Lời giải|Giải thích|Hướng dẫn giải|Giải)\s*(?:chi tiết)?\s*[:：]\s*([\s\S]*)$/i,
+  exp: /^\s*(?:Lời giải|Giải thích|Hướng dẫn giải|Giải)\s*(?:chi tiết|chung)?\s*[:：]\s*([\s\S]*)$/i,
   mark: /\s*[\(\[]\s*(Đúng|Sai|Đ|S|đúng|sai)\s*[\)\]]\s*\.?\s*$/u,
   expHead: /^\s*(?:(?:Bảng\s+)?đáp án\s*(?:và|,|&)\s*)?(?:Lời giải|Giải thích|Hướng dẫn giải)(?:\s+chi tiết)?\s*[:：]?\s*$/i,
   expTF: /^\s*([a-fA-F])\s*[.):\-–]\s*(Đúng|Sai|Đ|S)(?![\p{L}])\s*[.:,;\-–]?\s*([\s\S]*)$/iu,
@@ -542,6 +551,9 @@ function parseBlocks(blocks) {
       let n = 0; while (n < cur.stem.length && cur.stem[cur.stem.length - 1 - n].li) n++;
       if (n >= 2 && n <= 6) cur.stem.splice(cur.stem.length - n, n).forEach(x => cur.opts.push({ h: x.h, star: false, fmt: x.fmt || {}, v: null }));
     }
+    const n = cur.opts.length;
+    if (n >= 2 && cur.exp.length && cur.expAt === n && cur.opts.slice(0, -1).every(o => o.e)) { cur.opts[n - 1].e = cur.exp.join(' '); cur.exp = []; }
+    cur.exp = cur.exp.concat(cur.gexp);
     drafts.push(cur); cur = null; last = null;
   };
   const applyAns = (d, val) => {
@@ -553,9 +565,12 @@ function parseBlocks(blocks) {
   for (let bi = 0; bi < blocks.length; bi++) {
     const b = blocks[bi];
     if (b.k === 'key') { fin(); b.keys.forEach(k => keys.push({ ...k, pos: bi })); inKey = true; inExp = false; continue; }
-    if (b.k === 't') { if (cur && !cur.opts.length) cur.stem.push({ h: b.html, table: true }); continue; }
+    if (b.k === 't') { if (cur && last && last.k === 'exp') (cur.gen ? cur.gexp : cur.exp).push(b.html); else if (cur && !cur.opts.length) cur.stem.push({ h: b.html, table: true }); else if (cur && last && last.k === 'opt') cur.opts[cur.opts.length - 1].h += b.html; continue; }
     const raw = b.raw, tx = raw.trim();
     if (!tx && !/<img/.test(b.html)) continue;
+    if (!inExp && cur && RE.expHead.test(raw) && !endExpSection(blocks, bi, cur.num)) {
+      startExp(cur, /chung/i.test(raw), ''); last = { k: 'exp' }; continue;
+    }
     if (RE.expHead.test(raw)) { fin(); inExp = true; inKey = false; expPart = ''; expSeq++; expLastNum = 0; expCur = null; expLast = null; continue; }
     if (inExp && RE.dethead.test(raw)) inExp = false;
     else if (inExp && RE.keyHead.test(raw)) { inExp = false; inKey = true; continue; }
@@ -606,7 +621,7 @@ function parseBlocks(blocks) {
     if (!cur) { const h = hintOf(tx); if (h && tx.length < 300) secHint = h; }
     if (cur && (m = raw.match(RE.ans))) { applyAns(cur, m[1].trim()); last = null; continue; }
     if (cur && (m = raw.match(RE.exp))) {
-      cur.exp = []; cur.expAt = cur.opts.length; const p = sub(b.html, raw.length - m[1].length); if (p) cur.exp.push(p);
+      startExp(cur, /^[^:：]*chung/i.test(raw), sub(b.html, raw.length - m[1].length));
       last = { k: 'exp' }; continue;
     }
     let num = null, rest = null;
@@ -614,7 +629,7 @@ function parseBlocks(blocks) {
     else if (!usesCau && (m = raw.match(RE.qn)) && (+m[1] === 1 || +m[1] === lastNum + 1) && !(cur && cur.opts.length === 0 && cur.stem.length === 0 && false)) { num = +m[1]; rest = m[2]; }
     if (num !== null) {
       fin();
-      cur = { num, sec, part, hint: secHint, pos: bi, stem: [], opts: [], ansMC: -1, ansTF: null, saAns: null, exp: [], warns: [] };
+      cur = { num, sec, part, hint: secHint, pos: bi, stem: [], opts: [], ansMC: -1, ansTF: null, saAns: null, exp: [], gexp: [], warns: [] };
       lastNum = num;
       if (rest.trim() || /<img/.test(b.html)) cur.stem.push({ h: sub(b.html, raw.length - rest.length) });
       last = { k: 'stem' }; continue;
@@ -643,13 +658,26 @@ function parseBlocks(blocks) {
     if (cur && raw.length < 40 && !/\?/.test(raw) && /^\s*(?:đáp án|dap an|đ\.?a\b|answer)/i.test(raw)) cur.warns.push(`Dòng “${shorten(tx)}” trông như dòng đáp án nhưng không đọc được (thiếu dấu hai chấm?), đã nối vào nội dung câu hỏi`);
     if (cur && b.li && !cur.opts.length) { cur.stem.push({ h: b.html, li: true, fmt: b.fmt }); continue; }
     if (cur) {
-      if (last && last.k === 'exp') cur.exp.push(b.html);
+      if (last && last.k === 'exp') (cur.gen ? cur.gexp : cur.exp).push(b.html);
       else if (cur.opts.length && last && last.k === 'opt') cur.opts[cur.opts.length - 1].h += ' ' + b.html;
       else if (!cur.opts.length) cur.stem.push({ h: b.html });
     } else if (!inKey && (RE.opt.test(raw) || RE.ans.test(raw))) issues.push({ lvl: 'warn', msg: `Dòng “${shorten(tx)}” nằm ngoài mọi câu hỏi nên bị bỏ qua` });
   }
   fin();
   return resolve(drafts, keys, issues, exps);
+}
+/* "Lời giải" đứng riêng chỉ là phần cuối đề khi ngay sau nó đánh số câu lại từ đầu hoặc sang "Phần …" */
+function endExpSection(bl, i, num) {
+  if (/chi tiết|đáp án/i.test(bl[i].raw)) { const n = bl.slice(i + 1).find(x => x.k !== 'p' || x.raw.trim()); if (!n || n.k !== 'p') return true; }
+  const nx = bl.slice(i + 1).find(x => x.k === 'p' && x.raw.trim()); if (!nx) return false;
+  if (RE.head.test(nx.raw) || RE.head2.test(nx.raw) || RE.dethead.test(nx.raw)) return true;
+  const m = nx.raw.match(RE.q); return !!m && +m[1] <= num;
+}
+function startExp(cur, general, first) {
+  cur.gen = general;
+  const a = general ? cur.gexp : (cur.exp = []);
+  if (!general) cur.expAt = cur.opts.length;
+  if (first) a.push(first);
 }
 const stemHtml = st => st.map(x => x.table ? x.h : x.li ? '<p>• ' + x.h + '</p>' : '<p>' + x.h + '</p>').join('');
 const TFRE = /đúng\s*[\/\-]?\s*(hoặc\s*)?sai/i;
@@ -682,7 +710,7 @@ function resolve(drafts, keys, issues, exps) {
     have[type].add(d.num);
     const ex = d.exp.length ? null : takeExp(d, type);
     const base = { num: d.num, q, exp: d.exp.length ? d.exp.map(x => '<p>' + x + '</p>').join('') : (ex ? (type === 'tf' ? ex.html.map(x => '<p>' + x + '</p>').join('') : expHtml(ex)) : '') };
-    if (type !== 'tf' && d.opts.some(o => o.e)) base.exp += d.opts.map((o, i) => o.e ? '<p><b>' + LET[i] + '.</b> ' + o.e + '</p>' : '').join('');
+    if (type === 'mc' && d.opts.some(o => o.e)) base.oe = d.opts.map(o => o.e || '');
     if (type === 'tf' && ex) { const left = ex.items.filter(x => !(x.i >= 0 && x.i < n)); if (left.length) base.exp += expHtml({ html: [], items: left }); }
     if (type === 'mc') {
       let ans = d.opts.findIndex(o => o.star);
@@ -738,7 +766,7 @@ const cl = h => san(parseHtml(String(h || '')));
 function cleanQ(q) {
   if (!q || typeof q !== 'object') return null;
   const o = { type: q.type, num: q.num, q: cl(q.q), exp: cl(q.exp) };
-  if (q.type === 'mc' && Array.isArray(q.opts) && q.opts.length >= 2) { o.opts = q.opts.map(cl); o.ans = Number.isInteger(q.ans) ? q.ans : -1; }
+  if (q.type === 'mc' && Array.isArray(q.opts) && q.opts.length >= 2) { o.opts = q.opts.map(cl); if (Array.isArray(q.oe) && q.oe.some(Boolean)) o.oe = q.oe.map(cl); o.ans = Number.isInteger(q.ans) ? q.ans : -1; }
   else if (q.type === 'tf' && Array.isArray(q.items) && q.items.length >= 2) o.items = q.items.map(i => { const r = { t: cl(i.t), v: typeof i.v === 'boolean' ? i.v : null }; if (i.e) r.e = cl(i.e); return r; });
   else if (q.type === 'sa') o.ans = q.ans == null ? null : String(q.ans);
   else return null;
@@ -754,12 +782,74 @@ function splitTfExp(q) {
   return q;
 }
 
+/* =====================  Công thức Word (Equation) -> MathML  ===================== */
+const WNS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main';
+const ONS = 'http://schemas.openxmlformats.org/officeDocument/2006/math';
+function omml(el) {
+  const kid = n => [...el.children].find(c => c.localName === n);
+  const all = n => [...el.children].filter(c => c.localName === n);
+  const val = (pr, n, d) => { const p = kid(pr), x = p && [...p.children].find(c => c.localName === n); return x ? (x.getAttributeNS(ONS, 'val') ?? d) : d; };
+  const inner = e => e ? [...e.children].map(omml).join('') : '';
+  const row = n => '<mrow>' + inner(kid(n)) + '</mrow>';
+  const mo = c => c ? '<mo>' + esc(c) + '</mo>' : '';
+  switch (el.localName) {
+    case 'r': {
+      const t = all('t').map(x => x.textContent).join('');
+      return (t.match(/\d+(?:[.,]\d+)*|(?:sin|cos|tan|cot|log|ln|lim|max|min)|\s+|./gu) || []).map(k =>
+        /^\d/.test(k) ? '<mn>' + k + '</mn>' : /^\s+$/.test(k) ? '' : /^[a-z]{2,}$/.test(k) ? '<mi>' + k + '</mi>' : /^\p{L}$/u.test(k) ? '<mi>' + k + '</mi>' : mo(k)).join('');
+    }
+    case 'f': return '<mfrac>' + row('num') + row('den') + '</mfrac>';
+    case 'sSup': return '<msup>' + row('e') + row('sup') + '</msup>';
+    case 'sSub': return '<msub>' + row('e') + row('sub') + '</msub>';
+    case 'sSubSup': return '<msubsup>' + row('e') + row('sub') + row('sup') + '</msubsup>';
+    case 'rad': return inner(kid('deg')) ? '<mroot>' + row('e') + row('deg') + '</mroot>' : '<msqrt>' + row('e') + '</msqrt>';
+    case 'd': return '<mrow>' + mo(val('dPr', 'begChr', '(')) + all('e').map(e => '<mrow>' + inner(e) + '</mrow>').join(mo(val('dPr', 'sepChr', '|'))) + mo(val('dPr', 'endChr', ')')) + '</mrow>';
+    case 'nary': {
+      const c = mo(val('naryPr', 'chr', '∫')), a = inner(kid('sub')), b = inner(kid('sup'));
+      const op = a && b ? '<munderover>' + c + row('sub') + row('sup') + '</munderover>' : a ? '<munder>' + c + row('sub') + '</munder>' : b ? '<mover>' + c + row('sup') + '</mover>' : c;
+      return '<mrow>' + op + row('e') + '</mrow>';
+    }
+    case 'acc': return '<mover>' + row('e') + mo(val('accPr', 'chr', '\u0302').replace('\u20d7', '→').replace('\u0302', '^').replace('\u0305', '‾')) + '</mover>';
+    case 'bar': return val('barPr', 'pos', 'bot') === 'top' ? '<mover>' + row('e') + mo('‾') + '</mover>' : '<munder>' + row('e') + mo('_') + '</munder>';
+    case 'limLow': return '<munder>' + row('e') + row('lim') + '</munder>';
+    case 'limUpp': return '<mover>' + row('e') + row('lim') + '</mover>';
+    case 'eqArr': return '<mtable>' + all('e').map(e => '<mtr><mtd>' + inner(e) + '</mtd></mtr>').join('') + '</mtable>';
+    case 'm': return '<mtable>' + all('mr').map(r => '<mtr>' + [...r.children].map(e => '<mtd>' + inner(e) + '</mtd>').join('') + '</mtr>').join('') + '</mtable>';
+    default: return /Pr$/.test(el.localName) ? '' : inner(el);
+  }
+}
+/* Thay mỗi công thức bằng một mã tạm để mammoth không làm mất, sau đó trả lại dạng MathML */
+async function protectMath(buf, maths) {
+  if (!window.JSZip) throw new Error('chưa tải được thư viện đọc công thức (cần kết nối Internet).');
+  const zip = await JSZip.loadAsync(buf), file = zip.file('word/document.xml');
+  if (!file) return buf;
+  const doc = new DOMParser().parseFromString(await file.async('string'), 'application/xml');
+  const list = [...doc.getElementsByTagNameNS(ONS, 'oMath')];
+  if (!list.length) return buf;
+  for (const m of list) {
+    const r = doc.createElementNS(WNS, 'w:r'), t = doc.createElementNS(WNS, 'w:t');
+    t.textContent = '⟦M' + maths.length + '⟧'; r.appendChild(t);
+    maths.push('<math>' + omml(m) + '</math>');
+    const p = m.parentNode;
+    if (p.localName === 'oMathPara') { p.parentNode.insertBefore(r, p); p.removeChild(m); } else p.replaceChild(r, m);
+  }
+  zip.file('word/document.xml', new XMLSerializer().serializeToString(doc));
+  return zip.generateAsync({ type: 'arraybuffer' });
+}
+function restoreMath(r, maths) {
+  if (!maths.length) return r;
+  const walk = v => typeof v === 'string' ? v.replace(/⟦M(\d+)⟧/g, (x, i) => maths[i] || x) : Array.isArray(v) ? v.map(walk) : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x)])) : v;
+  r.qs = r.qs.map(walk); r.qs.forEach(q => { q.id = qid(q); });
+  r.issues.forEach(i => { i.msg = i.msg.replace(/⟦M\d+⟧/g, '[công thức]'); });
+  return r;
+}
+
 /* =====================  Đọc file  ===================== */
-async function readBlocks(f) {
+async function readBlocks(f, maths = []) {
   const n = f.name.toLowerCase();
   if (n.endsWith('.docx')) {
     if (!window.mammoth) throw new Error('chưa tải được thư viện đọc Word (cần kết nối Internet).');
-    const r = await mammoth.convertToHtml({ arrayBuffer: await f.arrayBuffer() }, { styleMap: ['u => u'] });
+    const r = await mammoth.convertToHtml({ arrayBuffer: await protectMath(await f.arrayBuffer(), maths) }, { styleMap: ['u => u'] });
     return blocksFromEl(parseHtml(r.value));
   }
   if (n.endsWith('.pdf')) {
@@ -1037,7 +1127,7 @@ function stepIdx(d) {
 function mkItem(q, st) {
   const so = cfg.so, fl = !!marks[q.id] || !!(st && st.f);
   if (q.type === 'mc') {
-    let arr = q.opts.map((t, i) => ({ t, ok: i === q.ans, o: i }));
+    let arr = q.opts.map((t, i) => ({ t, ok: i === q.ans, o: i, e: (q.oe && q.oe[i]) || '' }));
     if (st && st.ord) arr = st.ord.map(i => arr[i]).filter(Boolean);
     else if (so && !q.opts.every(o => !plain(o).trim() && !/<img/.test(o)) && !q.opts.some(o => NOSHUF.test(plain(o)))) arr = shuffle(arr);
     return { type: 'mc', src: q, id: q.id, q: q.q, exp: q.exp, sel: st && st.sel >= 0 ? st.sel : -1, flag: fl, opts: arr };
@@ -1096,6 +1186,7 @@ function qHtml(i) {
     q.opts.forEach((o, j) => {
       const c = s ? (o.ok ? 'ok' : q.sel === j ? 'bad' : '') : (q.sel === j ? 'on' : '');
       h += `<button class="opt ${c}" data-q="${i}" data-o="${j}" ${s ? 'disabled' : ''}><b>${LET[j] || j + 1}</b><span>${o.t}</span></button>`;
+      if (s && o.e) h += `<div class="exp itx"><b>Giải thích:</b> ${o.e}</div>`;
     });
   } else if (q.type === 'tf') {
     h += '<p class="msg" style="margin:0 0 6px">Chọn Đúng hoặc Sai cho từng ý.</p>';
@@ -1282,7 +1373,7 @@ const ansText = q => (q.type === 'mc' ? (q.ans >= 0 && q.ans < q.opts.length ? '
 const lbl = (q, i) => `Câu ${q.num || i + 1} (${TYPE_NAME[q.type]})`;
 const issOf = q => qIssues(q).concat((q._notes || []).map(m => ({ lvl: 'warn', msg: m })));
 function pvBody(q, g, i) {
-  if (q.type === 'mc') return q.opts.map((o, j) => `<button class="opt ${q.ans === j ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-po="${j}"><b>${LET[j]}</b><span>${o}</span></button>`).join('') + '<p class="msg">Bấm vào phương án để chọn đáp án đúng.</p>';
+  if (q.type === 'mc') return q.opts.map((o, j) => `<button class="opt ${q.ans === j ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-po="${j}"><b>${LET[j]}</b><span>${o}</span></button>${q.oe && q.oe[j] ? `<div class="exp itx"><b>Giải thích:</b> ${q.oe[j]}</div>` : ''}`).join('') + '<p class="msg">Bấm vào phương án để chọn đáp án đúng.</p>';
   if (q.type === 'tf') return q.items.map((it, k) => `<div class="st"><p>${'abcdef'[k]}) ${it.t}</p><div class="tf"><button class="${it.v === true ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-ps="${k}" data-pv="1">Đúng</button><button class="${it.v === false ? 'ok' : ''}" data-pg="${g}" data-pi="${i}" data-ps="${k}" data-pv="0">Sai</button></div></div>${it.e ? `<div class="exp itx"><b>Giải thích:</b> ${it.e}</div>` : ''}`).join('');
   return `<input type="text" data-pa="${g}:${i}" value="${esc(q.ans || '')}" placeholder="Nhập đáp án đúng">`;
 }
@@ -1391,7 +1482,7 @@ async function handleFiles(files) {
         mergeBackup(d);
         for (const s of list) { const qs = (s.qs || []).map(cleanQ).filter(Boolean); if (qs.length) pend.push({ name: s.name || f.name.replace(/\.[^.]+$/, ''), qs, skipped: 0, issues: [], src: s.src || undefined }); }
       } else {
-        const r = parseBlocks(await readBlocks(f));
+        const maths = [], r = restoreMath(parseBlocks(await readBlocks(f, maths)), maths);
         if (!r.qs.length) { $('#status').textContent = `Không nhận được câu hỏi nào từ “${f.name}”. Xem mục “Các định dạng đề được nhận” bên dưới.`; continue; }
         pend.push({ name: f.name.replace(/\.[^.]+$/, ''), qs: r.qs, skipped: r.skipped, issues: r.issues });
       }
@@ -1493,7 +1584,7 @@ function edOpen(q, from, qi, setId) {
   ed = {
     q, from: from || 'manage', qi, type: q ? q.type : 'mc',
     setId: s ? s.id : (setId && sets.some(x => x.id === setId) ? setId : (cfg.set !== 'all' && sets.some(x => x.id === cfg.set) ? cfg.set : (sets[0] ? sets[0].id : '__new'))),
-    rows: q ? (q.type === 'mc' ? q.opts.map((h, i) => ({ h, ok: i === q.ans, v: null })) : q.type === 'tf' ? q.items.map(i => ({ h: i.t, ok: false, v: i.v, e: i.e || '' })) : []) : [0, 1, 2, 3].map(() => ({ h: '', ok: false, v: null })),
+    rows: q ? (q.type === 'mc' ? q.opts.map((h, i) => ({ h, ok: i === q.ans, v: null, e: (q.oe && q.oe[i]) || '' })) : q.type === 'tf' ? q.items.map(i => ({ h: i.t, ok: false, v: i.v, e: i.e || '' })) : []) : [0, 1, 2, 3].map(() => ({ h: '', ok: false, v: null })),
     ans: q && q.type === 'sa' ? (q.ans || '') : ''
   };
   showPanel('edit');
@@ -1510,7 +1601,7 @@ function edRender() {
   const mc = t === 'mc';
   while (ed.rows.length < 4) ed.rows.push({ h: '', ok: false, v: null });
   B.innerHTML = `<p class="msg">${mc ? 'Các phương án: bấm nút tròn ở phương án đúng.' : 'Các ý: chọn Đúng hoặc Sai cho từng ý.'}</p>` +
-    ed.rows.map((r, i) => `<div class="erow"><b class="el">${(mc ? LET : 'abcdef')[i]}</b>${mc ? `<input type="radio" name="ecor" ${r.ok ? 'checked' : ''} aria-label="Đáp án đúng">` : `<select aria-label="Đúng hay sai"><option value="">?</option><option value="1" ${r.v === true ? 'selected' : ''}>Đúng</option><option value="0" ${r.v === false ? 'selected' : ''}>Sai</option></select>`}${mc ? `<div class="ce" contenteditable="true" data-ph="Nội dung phương án">${r.h}</div>` : `<div style="flex:1;min-width:0"><div class="ce" contenteditable="true" data-ph="Nội dung ý">${r.h}</div><div class="ce ce2" contenteditable="true" data-ph="Giải thích riêng cho ý này (không bắt buộc)">${r.e || ''}</div></div>`}<button class="sm" data-rdel="${i}" aria-label="Xóa dòng">✕</button></div>`).join('') +
+    ed.rows.map((r, i) => `<div class="erow"><b class="el">${(mc ? LET : 'abcdef')[i]}</b>${mc ? `<input type="radio" name="ecor" ${r.ok ? 'checked' : ''} aria-label="Đáp án đúng">` : `<select aria-label="Đúng hay sai"><option value="">?</option><option value="1" ${r.v === true ? 'selected' : ''}>Đúng</option><option value="0" ${r.v === false ? 'selected' : ''}>Sai</option></select>`}<div style="flex:1;min-width:0"><div class="ce" contenteditable="true" data-ph="Nội dung">${r.h}</div><div class="ce ce2" contenteditable="true" data-ph="Giải thích riêng (không bắt buộc)">${r.e || ''}</div></div><button class="sm" data-rdel="${i}" aria-label="Xóa dòng">✕</button></div>`).join('') +
     `<div class="row"><button class="sm" id="eAdd" ${ed.rows.length >= 6 ? 'disabled' : ''}>+ Thêm ${mc ? 'phương án' : 'ý'}</button></div>` +
     (mc ? '<p class="msg">Nếu các phương án đã nằm sẵn trong ảnh của câu hỏi, để trống nội dung phương án (chỉ giữ A, B, C, D) và chọn đáp án đúng.</p>' : '');
 }
@@ -1541,7 +1632,7 @@ function edSave(next) {
     if (rows.length < 2) { toast('Cần ít nhất 2 ' + (ed.type === 'mc' ? 'phương án.' : 'ý.')); return; }
     if (ed.type === 'mc') {
       const a = rows.findIndex(r => r.ok); if (a < 0) { toast('Hãy chọn phương án đúng (nút tròn).'); return; }
-      o.opts = rows.map(r => r.h); o.ans = a;
+      o.opts = rows.map(r => r.h); o.ans = a; if (rows.some(r => hasC(r.e))) o.oe = rows.map(r => r.e || '');
     } else {
       if (rows.some(r => r.v === null)) { toast('Hãy chọn Đúng hoặc Sai cho tất cả các ý.'); return; }
       o.items = rows.map(r => hasC(r.e) ? { t: r.h, v: r.v, e: r.e } : { t: r.h, v: r.v });
@@ -1744,6 +1835,7 @@ function qIssues(q) {
   const o = [], add = (lvl, msg) => o.push({ lvl, msg });
   if (!hasC(q.q)) add('err', 'Câu hỏi không có nội dung (chữ hoặc ảnh)');
   else if (!/<img/.test(q.q) && plain(q.q).trim().length < 6) add('warn', 'Nội dung câu hỏi rất ngắn, có thể bị cắt mất');
+  if (/data:image\/(x-)?(wmf|emf)/i.test(JSON.stringify(q))) add('warn', 'Có hình/công thức dạng WMF (thường là MathType) trình duyệt không hiển thị được: gõ lại bằng Equation của Word (Alt + =) hoặc chụp thành ảnh PNG');
   if (q.type === 'mc') {
     const n = q.opts.length, blank = q.opts.map((h, i) => hasC(h) ? -1 : i).filter(i => i >= 0), allBlank = blank.length === n;
     if (n < 2) add('err', `Chỉ có ${n} phương án (cần ít nhất 2)`);
@@ -1859,6 +1951,7 @@ document.addEventListener('paste', async e => {
 });
 function convType(q, t) {
   if (q.type === t) return;
+  delete q.oe;
   if (t === 'sa') { const a = q.type === 'mc' && q.ans >= 0 && q.opts[q.ans] ? plain(q.opts[q.ans]).trim() : null; q.type = 'sa'; delete q.opts; delete q.items; q.ans = a; }
   else if (t === 'tf') { const src = q.type === 'mc' ? q.opts : []; q.items = src.map(h => ({ t: h, v: null })); while (q.items.length < 4) q.items.push({ t: '', v: null }); delete q.opts; delete q.ans; q.type = 'tf'; }
   else { const src = q.type === 'tf' ? q.items.map(i => i.t) : []; q.opts = src.length >= 2 ? src : ['', '', '', '']; q.ans = -1; delete q.items; q.type = 'mc'; }
