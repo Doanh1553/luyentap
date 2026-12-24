@@ -1460,7 +1460,11 @@ function doAct(act, gi) {
     const s = sets.find(x => x.id === cfg.set);
     if (!s) { toast('Hãy chọn một bộ đề cụ thể ở phần “Thiết lập” để thêm vào.'); return; }
     const have = new Set(s.qs.map(q => q.id)), add = good.filter(q => !have.has(q.id));
-    s.qs = s.qs.concat(add); target = s; msg = `Đã thêm ${add.length} câu vào “${s.name}”` + (good.length > add.length ? ` (bỏ ${good.length - add.length} câu trùng).` : '.');
+    /* Câu trùng: nếu bản mới có giải thích thì thay bản cũ để cập nhật đáp án và giải thích */
+    const hasExp = q => !!(q.exp || q.oe || (q.items && q.items.some(i => i.e)));
+    const fresh = new Map(good.filter(q => !isBad(q) && hasExp(q)).map(q => [q.id, q]));
+    let upd = 0;
+    s.qs = s.qs.map(q => { const n = fresh.get(q.id); if (!n || JSON.stringify(n) === JSON.stringify(q)) return q; upd++; return n; }).concat(add); target = s; msg = `Đã thêm ${add.length} câu vào “${s.name}”` + (upd ? `, cập nhật ${upd} câu trùng.` : '.');
   }
   saveSets(); saveCfg(); pend.splice(gi, 1); syncSetUI(); build(); renderPrev();
   if (nerr) {
